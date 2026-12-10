@@ -47,6 +47,10 @@ end
         @test_throws ArgumentError GPS(split = :roundrobin)
         @test_throws ArgumentError GPS(nchunks = 2, chunksize = 3)
         @test_throws ArgumentError GPS(nchunks = -1)
+        @test_throws ArgumentError GPS(nchunks = 0)
+        @test_throws ArgumentError GPS(chunksize = 0)
+        @test_throws ArgumentError PS(busy = :wait)
+        @test_throws ArgumentError GPS(busy = :wait)
         @test occursin("per thread", sprint(show, MIME"text/plain"(), PS()))
         @test occursin("fixed size (7)", sprint(show, MIME"text/plain"(), GPS(chunksize = 7)))
         @test team_nchunks(1:1000) == (NW == 1 ? 1 : NW)
@@ -131,8 +135,19 @@ end
         @test sum(ibufs) == 1:100
     end
 
+    @testset "outputtype = Nothing" begin
+        # Only `tforeach` skips the reduction, not any operation with `outputtype = Nothing`
+        for sched in (PS(), GPS())
+            n = Threads.Atomic{Int}(0)
+            r = tmapreduce(_ -> nothing, (_, _) -> (Threads.atomic_add!(n, 1); nothing),
+                1:100; init = nothing, outputtype = Nothing, scheduler = sched)
+            @test r === nothing
+            @test n[] >= 99
+        end
+    end
+
     @testset "@tasks" begin
-        # @local: task-local values live in the persistent workers
+        # @local: initialized once per chunk (per element for `chunks` inputs)
         r = @tasks for i in 1:100
             @set scheduler = PS()
             @set reducer = +
@@ -153,6 +168,50 @@ end
             @set ntasks = 2
         end
     end
+end
+
+# `@local` makes a new `TaskLocalValue` for every operation. The pool's tasks and the
+# calling task live on, so the values must not go into their `task_local_storage`.
+function local_sum(x, sched)
+    return @tasks for i in eachindex(x)
+        @set scheduler = sched
+        @set reducer = +
+        @local buf = zeros(3)
+        buf[1] += x[i]
+        x[i]
+    end
+end
+function local_items(x, sched)
+    return @tasks for c in index_chunks(x; n = 2NW)
+        @set scheduler = sched
+        @set reducer = +
+        @local buf = zeros(3)
+        buf[1] = sum(view(x, c))
+    end
+end
+# The largest storage of the tasks that run the chunks (which tasks those are can change
+# between operations, and with `busy = :tasks` they may be spawned ones)
+tls_sizes() = maximum(tmap(_ -> length(task_local_storage()), 1:NW; scheduler = team))
+
+@testset "@local does not grow task-local storage" begin
+    x = rand(1000)
+    for sched in (PS(), GPS(), GPS(chunksize = 3), PS(busy = :serial))
+        @test local_sum(x, sched) ≈ sum(x)
+        @test local_items(x, sched) ≈ sum(x)
+        before = (length(task_local_storage()), tls_sizes())
+        for _ in 1:100
+            local_sum(x, sched)
+            local_items(x, sched)
+        end
+        @test (length(task_local_storage()), tls_sizes()) == before
+    end
+    # nested operations run serially, inside a chunk
+    unchanged = tmap(1:NW; scheduler = team) do _
+        n = length(task_local_storage())
+        local_sum(x, team)
+        length(task_local_storage()) == n
+    end
+    @test all(unchanged)
 end
 
 @testset "boxed captures" begin

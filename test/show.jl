@@ -38,6 +38,12 @@
           ├ Chunking: one chunk per thread
           └ When busy: tasks"""
 
+    @test repr("text/plain", GreedyTeamScheduler()) ==
+          """
+          GreedyTeamScheduler
+          ├ Chunking: fixed count ($(4 * nt))
+          └ When busy: tasks"""
+
     @test repr("text/plain", GreedyTeamScheduler(; chunksize = 7, busy = :serial)) ==
           """
           GreedyTeamScheduler

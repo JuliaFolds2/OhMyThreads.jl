@@ -413,8 +413,9 @@ and world age. If chunks throw, the exception of the first failing chunk is reth
 
 The task index (`OhMyThreads.WithTaskIndex`, `@task_index`) is the chunk index; for
 `chunks`/`index_chunks` inputs the position of the chunk, as with the other schedulers.
-Task-local values (`@local`) live in the persistent worker tasks: initialized once per
-worker, reused across operations.
+Task-local values (`@local`, `WithTaskLocals`) are initialized once per chunk (for
+`chunks`/`index_chunks` inputs, once per element, like a task of the other schedulers) and
+not kept in the `task_local_storage` of the persistent workers, which would never free them.
 
 Supports arrays and `chunks`/`index_chunks` inputs. `ntasks` is not supported: chunks are
 not guaranteed to run at the same time, so `@barrier` can not be used.
@@ -426,10 +427,11 @@ not guaranteed to run at the same time, so `@barrier` can not be used.
     * Use `:serial` in code that is itself run in parallel by tasks or `@threads`: spreading its loops over threads that are busy already only oversubscribes them.
 """
 struct TeamScheduler <: Scheduler
+    busy::Symbol
     schedule::ThreadTeams.StaticSchedule
     function TeamScheduler(; busy::Symbol = :tasks, kwargs...)
         isempty(kwargs) || unsupported_team_kwargs("TeamScheduler", kwargs)
-        return new(ThreadTeams.StaticSchedule(; busy))
+        return new(busy, ThreadTeams.StaticSchedule(; busy))
     end
 end
 from_symbol(::Val{:team}) = TeamScheduler
@@ -445,7 +447,7 @@ until none are left. For operations whose iterations take very different times.
 In contrast to the [`GreedyScheduler`](@ref), chunks are contiguous and reductions combine
 the chunk results in chunk order, so the reducing function only has to be associative and
 the result is deterministic for a given number of chunks. The task index is the chunk
-index.
+index, and task-local values (`@local`) are initialized once per chunk.
 
 ## Keyword arguments:
 
@@ -453,26 +455,33 @@ index.
     * Determines the number of chunks.
 - `chunksize::Integer` (default not set)
     * Specifies the desired chunk size (instead of the number of chunks).
-    * The options `chunksize` and `nchunks` are **mutually exclusive** (only one may be a positive integer).
+    * The options `chunksize` and `nchunks` are **mutually exclusive**.
 - `busy::Symbol` (default `:tasks`): see [`TeamScheduler`](@ref).
 """
-struct GreedyTeamScheduler <: Scheduler
-    nchunks::Int
-    chunksize::Int
+struct GreedyTeamScheduler{C <: ChunkingMode} <: Scheduler
+    # Only for the team schedulers' own chunking (src/team.jl): `chunking_args` is not
+    # defined, so the generic code sees no chunking
+    chunking_args::ChunkingArgs{C, Consecutive}
+    busy::Symbol
     schedule::ThreadTeams.GreedySchedule
     function GreedyTeamScheduler(;
-            nchunks::Integer = 0, chunksize::Integer = 0, busy::Symbol = :tasks,
-            kwargs...
+            nchunks::Union{Integer, Nothing} = nothing,
+            chunksize::Union{Integer, Nothing} = nothing,
+            busy::Symbol = :tasks, kwargs...
     )
         isempty(kwargs) || unsupported_team_kwargs("GreedyTeamScheduler", kwargs)
-        (nchunks >= 0 && chunksize >= 0) ||
-            throw(ArgumentError("nchunks and chunksize must be non-negative"))
-        (nchunks > 0 && chunksize > 0) &&
-            throw(ArgumentError("nchunks and chunksize are mutually exclusive"))
-        return new(nchunks, chunksize, ThreadTeams.GreedySchedule(; busy))
+        (isnothing(nchunks) || nchunks > 0) ||
+            throw(ArgumentError("nchunks must be a positive integer"))
+        (isnothing(chunksize) || chunksize > 0) ||
+            throw(ArgumentError("chunksize must be a positive integer"))
+        ca = ChunkingArgs(GreedyTeamScheduler;
+            n = nchunks, size = chunksize, split = Consecutive(), chunking = true)
+        schedule = ThreadTeams.GreedySchedule(; busy)
+        return new{chunking_mode(ca)}(ca, busy, schedule)
     end
 end
 from_symbol(::Val{:greedyteam}) = GreedyTeamScheduler
+default_nchunks(::Type{GreedyTeamScheduler}) = 4 * nthreads(:default)
 
 const TeamSchedulers = Union{TeamScheduler, GreedyTeamScheduler}
 
@@ -491,17 +500,14 @@ const TeamSchedulers = Union{TeamScheduler, GreedyTeamScheduler}
     throw(ArgumentError("$name does not take the keyword argument$(length(kwargs) > 1 ? "s" : "") $ks"))
 end
 
-_busystr(s::TeamScheduler) = s.schedule === ThreadTeams.StaticSchedule(; busy = :serial) ? "serial" : "tasks"
-_busystr(s::GreedyTeamScheduler) = s.schedule === ThreadTeams.GreedySchedule(; busy = :serial) ? "serial" : "tasks"
-
 function Base.show(io::IO, ::MIME"text/plain", s::TeamScheduler)
-    print(io, "TeamScheduler\n├ Chunking: one chunk per thread\n└ When busy: ", _busystr(s))
+    print(io, "TeamScheduler\n├ Chunking: one chunk per thread\n└ When busy: ", s.busy)
 end
 function Base.show(io::IO, ::MIME"text/plain", g::GreedyTeamScheduler)
+    ca = g.chunking_args
     print(io, "GreedyTeamScheduler\n├ Chunking: ",
-        g.chunksize > 0 ? "fixed size ($(g.chunksize))" :
-        g.nchunks > 0 ? "fixed count ($(g.nchunks))" : "fixed count (4 per thread)",
-        "\n└ When busy: ", _busystr(g))
+        has_size(ca) ? "fixed size ($(ca.size))" : "fixed count ($(ca.n))",
+        "\n└ When busy: ", g.busy)
 end
 
 end # module

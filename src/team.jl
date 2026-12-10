@@ -32,8 +32,8 @@ end
 @inline function team_nchunks_for_length(len::Int, g::GreedyTeamScheduler)
     len <= 1 && return 1
     ThreadTeams.runs_serially(g.schedule) && return 1
-    m = g.chunksize > 0 ? cld(len, g.chunksize) :
-        g.nchunks > 0 ? g.nchunks : 4 * ThreadTeams.nworkers()
+    ca = g.chunking_args
+    m = chunking_mode(ca) === FixedSize ? cld(len, ca.size::Int) : ca.n::Int
     return min(m, len)
 end
 
@@ -58,36 +58,27 @@ const ChunksInput = Union{
     ChunkSplitters.Internals.Enumerate,
 }
 
-# The check for variables captured in a `Core.Box`, computed from the closure's type at
-# compile time so it costs nothing (`check_boxed_captures` allocates about 100 bytes per
-# call). Same error, same opt-out (`@allow_boxed_captures`), and it also looks into
-# closures that the closure captures.
-function boxed_fields!(out::Vector{Symbol}, @nospecialize(T), seen::Vector{Any})
-    (isconcretetype(T) && !any(S -> S === T, seen)) || return out
-    push!(seen, T)
-    for i in 1:fieldcount(T)
-        FT = fieldtype(T, i)
-        if FT === Core.Box
-            push!(out, fieldname(T, i))
-        elseif FT !== Union{} && FT <: Function
-            boxed_fields!(out, FT, seen)
-        end
-    end
-    return out
+# `@local` values (`WithTaskLocals`). The other schedulers look them up in the
+# `task_local_storage` of the task that runs the chunk, keyed by the `TaskLocalValue`, and
+# the storage goes away with the spawned task. The tasks of the pool (and the calling task,
+# which runs chunks too) live on, and `@local` makes a new `TaskLocalValue` for every
+# operation, so every operation would leave an entry in each of them. Instead, call the
+# initializers directly: `chunk_local(f, c)` is `promise_task_local(f, c)` with fresh
+# values, for the chunk with task index `c`, and `fresh_locals(op)` is
+# `fresh_locals(op)`. Resolved once per chunk, so the values live as long as the
+# chunk; for `chunks`/`index_chunks` inputs, once per element, which is a task of the
+# other schedulers.
+@inline fresh_locals(f) = f
+@inline function fresh_locals(f::WithTaskLocals{F}) where {F}
+    return f.inner_func(map(tlv -> tlv.initializer()::eltype(tlv), f.tasklocals))
 end
-@generated function boxed_captures(::Type{F}) where {F}
-    return Expr(:tuple, map(QuoteNode, boxed_fields!(Symbol[], F, Any[]))...)
+@inline chunk_local(f, ::Int) = f
+@inline chunk_local(f::WithTaskLocals{F}, c::Int) where {F} = chunk_local(fresh_locals(f), c)
+@inline function chunk_local(f::WithTaskIndex{F}, c::Int) where {F}
+    g = fresh_locals(f.f)
+    return (args...) -> g(c, args...)
 end
-@noinline function boxed_capture_error(vars::Tuple)
-    allowing_boxed_captures[] && return nothing
-    throw(BoxedVariableError(Symbol[vars...]))
-end
-@inline check_boxed_captures() = nothing
-@inline function check_boxed_captures(f, fs...)
-    vars = boxed_captures(typeof(f))
-    isempty(vars) || boxed_capture_error(vars)
-    return check_boxed_captures(fs...)
-end
+@inline chunk_local(f::TaskIndexFactory{F}, c::Int) where {F} = chunk_local(f.factory(c), c)
 
 # Chunk `c` of `n` of arrays with equal indices: `mapreduce` over views, task index `c`
 struct MapReduceArrays{F, Op, A, K}
@@ -101,12 +92,12 @@ function (j::MapReduceArrays)(c::Int)
     r = chunk_range(first(j.arrs), c, j.n)
     args = map(B -> view(B, r), j.arrs)
     return mapreduce(
-        promise_task_local(j.f, c), promise_task_local(j.op), args...;
+        chunk_local(j.f, c), fresh_locals(j.op), args...;
         j.kwargs...
     )
 end
 
-# Chunk `c` of `n` of `tforeach` over arrays with equal indices (`outputtype = Nothing`):
+# Chunk `c` of `n` of `tforeach` over arrays with equal indices (`op` is `foreach_reducer`):
 # the loop over the chunk's indices written out. `MapReduceArrays` would build a view of
 # every array and fold the `nothing`s of `f` with `mapreduce`; for loops of a few
 # iterations per chunk that costs about as much as the iterations (35-55 ns per loop on a
@@ -120,7 +111,7 @@ struct ForeachArrays{F, A}
 end
 function (j::ForeachArrays)(c::Int)
     r = chunk_range(first(j.arrs), c, j.n)
-    f = promise_task_local(j.f, c)
+    f = chunk_local(j.f, c)
     for i in r
         f(map(B -> (@inbounds B[i]), j.arrs)...)
     end
@@ -142,16 +133,16 @@ function (j::MapReduceItems)(c::Int)
         # With `init` (as for `tforeach`), `mapreduce` is the left fold
         # `op(op(init, f(item1)), f(item2))...` (`Base.mapfoldl_impl`); written out, it
         # stays off every chunk's critical path
-        op = promise_task_local(j.op)
+        op = fresh_locals(j.op)
         acc = j.kwargs.init
         for i in r
-            acc = op(acc, promise_task_local(j.f, i)(j.items[i]))
+            acc = op(acc, chunk_local(j.f, i)(j.items[i]))
         end
         return acc
     end
     return mapreduce(
-        i -> promise_task_local(j.f, i)(j.items[i]),
-        promise_task_local(j.op), r; j.kwargs...
+        i -> chunk_local(j.f, i)(j.items[i]),
+        fresh_locals(j.op), r; j.kwargs...
     )
 end
 
@@ -162,7 +153,7 @@ function _tmapreduce(
         sched::TeamSchedulers,
         mapreduce_kwargs
     )::OutputType where {F, Op, OutputType}
-    check_boxed_captures(f, op)
+    throw_if_boxed_captures(f, op)
     A = first(Arrs)
     if A isa ChunksInput
         length(Arrs) == 1 ||
@@ -170,7 +161,7 @@ function _tmapreduce(
         job = MapReduceItems(f, op, A, team_nchunks(A, sched), mapreduce_kwargs)
     elseif A isa AbstractArray
         check_all_have_same_indices(Arrs)
-        if OutputType === Nothing
+        if op isa typeof(foreach_reducer)
             # `tforeach`: no results to combine
             job = ForeachArrays(f, Arrs, team_nchunks(A, sched))
         else
@@ -185,13 +176,13 @@ function _tmapreduce(
         )
     end
     job.n == 1 && return job(1)
-    if OutputType === Nothing
+    if op isa typeof(foreach_reducer)
         # `tforeach` (and `@tasks` without a reduction) has no results to combine: run the
         # chunks without `run_fold`'s partials buffer and exception handler
         ThreadTeams.run_chunks(job, job.n, sched.schedule)
         return nothing
     end
-    return ThreadTeams.run_fold(job, promise_task_local(op), job.n, sched.schedule)
+    return ThreadTeams.run_fold(job, fresh_locals(op), job.n, sched.schedule)
 end
 
 # Chunk `c` of `n` of `tmap`: the vector of results of the chunk
@@ -202,7 +193,7 @@ struct MapArrays{F, A}
 end
 function (j::MapArrays)(c::Int)
     r = chunk_range(first(j.arrs), c, j.n)
-    return map(promise_task_local(j.f, c), map(B -> view(B, r), j.arrs)...)
+    return map(chunk_local(j.f, c), map(B -> view(B, r), j.arrs)...)
 end
 
 struct MapItems{F, I}
@@ -212,7 +203,7 @@ struct MapItems{F, I}
 end
 function (j::MapItems)(c::Int)
     r = chunk_range(j.items, c, j.n)
-    return map(i -> promise_task_local(j.f, i)(j.items[i]), r)
+    return map(i -> chunk_local(j.f, i)(j.items[i]), r)
 end
 
 function map_chunks(sched::TeamSchedulers, job::J) where {J}
@@ -224,7 +215,7 @@ function _tmap(
         sched::TeamSchedulers, f::F, A::AbstractArray,
         _Arrs::AbstractArray...
     ) where {F}
-    check_boxed_captures(f)
+    throw_if_boxed_captures(f)
     Arrs = (A, _Arrs...)
     v = map_chunks(sched, MapArrays(f, Arrs, team_nchunks(A, sched)))
     return reshape(v, size(A)...)
@@ -236,6 +227,6 @@ function _tmap(
     ) where {F}
     isempty(_Arrs) ||
         throw(ArgumentError("chunks input can not be combined with other inputs"))
-    check_boxed_captures(f)
+    throw_if_boxed_captures(f)
     return map_chunks(sched, MapItems(f, A, team_nchunks(A, sched)))
 end
