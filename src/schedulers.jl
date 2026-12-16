@@ -408,8 +408,10 @@ many short operations with balanced iterations.
 Only one parallel operation runs on the pool at a time. One started inside a chunk
 (nested) runs serially. One started while another task uses the pool runs on spawned tasks
 or serially, see `busy`. Chunks run in the caller's dynamic scope (`ScopedValue`s, logger)
-and world age. If chunks throw, the exception of the first failing chunk is rethrown
-(unwrapped, not as a `CompositeException`) once all started chunks have finished.
+and world age. If chunks throw, the exception of the first failing chunk (what a serial
+loop would throw) is rethrown as is, not wrapped in a `TaskFailedException` like the other
+schedulers, once all started chunks have finished. The backtrace of the worker that ran it
+is kept as a `ThreadTeams.ChunkFailedException` on the exception stack ("caused by").
 
 The task index (`OhMyThreads.WithTaskIndex`, `@task_index`) is the chunk index; for
 `chunks`/`index_chunks` inputs the position of the chunk, as with the other schedulers.
