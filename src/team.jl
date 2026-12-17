@@ -65,7 +65,7 @@ const ChunksInput = Union{
 # operation, so every operation would leave an entry in each of them. Instead, call the
 # initializers directly: `chunk_local(f, c)` is `promise_task_local(f, c)` with fresh
 # values, for the chunk with task index `c`, and `fresh_locals(op)` is
-# `fresh_locals(op)`. Resolved once per chunk, so the values live as long as the
+# `promise_task_local(op)`. Resolved once per chunk, so the values live as long as the
 # chunk; for `chunks`/`index_chunks` inputs, once per element, which is a task of the
 # other schedulers.
 @inline fresh_locals(f) = f
