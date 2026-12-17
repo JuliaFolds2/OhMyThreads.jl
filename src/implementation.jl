@@ -438,7 +438,55 @@ function Base.showerror(io::IO, bve::BoxedVariableError)
     end
 end
 
-function throw_if_boxed_captures(f)
+# Throw a `BoxedVariableError` if `f`, or a function that it captures, captures a variable
+# in a `Core.Box` (unless `@allow_boxed_captures`). Worked out from the type of `f` at
+# compile time: free when nothing is boxed, while looking at the fields at run time costs
+# about 1 µs and 96 bytes per call. Only a field whose type is an abstract `Function` (not
+# one of a closure, which has the concrete type of the captured value) needs its value,
+# and is checked at run time.
+function boxed_fields!(out::Vector{Symbol}, @nospecialize(T), seen::Vector{Any})
+    any(S -> S === T, seen) && return true
+    push!(seen, T)
+    static = true
+    for i in 1:fieldcount(T)
+        FT = fieldtype(T, i)
+        if FT === Core.Box
+            push!(out, fieldname(T, i))
+        elseif FT !== Union{} && FT <: Function
+            if isconcretetype(FT)
+                static &= boxed_fields!(out, FT, seen)
+            else
+                static = false
+            end
+        end
+    end
+    return static
+end
+# The names of the boxed variables, and whether that is all (`false`: check at run time)
+@generated function boxed_captures(::Type{F}) where {F}
+    out = Symbol[]
+    static = boxed_fields!(out, F, Any[])
+    return :($(Expr(:tuple, map(QuoteNode, out)...)), $static)
+end
+
+@inline function throw_if_boxed_captures(f::F) where {F}
+    vars, static = boxed_captures(F)
+    static || return throw_if_boxed_captures_dynamic(f)
+    isempty(vars) || boxed_capture_error(vars)
+    return nothing
+end
+@inline function throw_if_boxed_captures(f, fs...)
+    throw_if_boxed_captures(f)
+    throw_if_boxed_captures(fs...)
+end
+
+@noinline function boxed_capture_error(vars::Tuple)
+    allowing_boxed_captures[] && return nothing
+    throw(BoxedVariableError(Symbol[vars...]))
+end
+
+# Looks at the values of the fields that are functions
+@noinline function throw_if_boxed_captures_dynamic(f)
     if allowing_boxed_captures[]
         return nothing
     end
@@ -453,15 +501,10 @@ function throw_if_boxed_captures(f)
             f_inner = getfield(f, i)
             if f !== f_inner
                 # don't recurse into self!
-                throw_if_boxed_captures(getfield(f, i))
+                throw_if_boxed_captures_dynamic(getfield(f, i))
             end
         end
     end
-end
-
-function throw_if_boxed_captures(f, fs...)
-    throw_if_boxed_captures(f)
-    throw_if_boxed_captures(fs...)
 end
 
 #-------------------------------------------------------------
@@ -472,9 +515,13 @@ end
 
 #-------------------------------------------------------------
 
+# The reducer of `tforeach`, which has no results to combine: the team schedulers dispatch
+# on it to run the loop without combining anything
+foreach_reducer(l, _) = l
+
 function tforeach(f::F, A...; scheduler::MaybeScheduler = NotGiven(),
         init = nothing, outputtype::Type = Nothing, kwargs...)::Nothing where {F}
-    tmapreduce_positional(f, (l, r) -> l, A, Nothing, scheduler, nothing, kwargs)
+    tmapreduce_positional(f, foreach_reducer, A, Nothing, scheduler, nothing, kwargs)
     return nothing
 end
 
@@ -670,5 +717,7 @@ tcollect(gen::Base.Generator{<:AbstractArray}; kwargs...) = tmap(gen.f, gen.iter
 
 tcollect(::Type{T}, A; kwargs...) where {T} = tmap(identity, T, A; kwargs...)
 tcollect(A; kwargs...) = tmap(identity, A; kwargs...)
+
+include("team.jl")
 
 end # module Implementation
